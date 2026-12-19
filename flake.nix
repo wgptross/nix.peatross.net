@@ -54,6 +54,7 @@
             jq
             nixos-rebuild-ng
             openssh
+            openssl
           ];
           text = builtins.readFile ./config/scripts/pve.sh;
         };

@@ -496,9 +496,20 @@ cp deploy/pve.env.example deploy/pve.env                           # git-ignored
 $EDITOR deploy/pve.env    # PVE_URL, PVE_NODE, storages, bridge, VM_USER, SSH key
 ```
 
-For TLS, download the Proxmox CA (`/etc/pve/pve-root-ca.pem`, also under the
-node's *System → Certificates*) to `~/.config/pve/pve-root-ca.pem`, or set
-`PVE_INSECURE=1` while testing. `VM_USER` must be an admin account from
+TLS: Proxmox's default certificate is self-signed and usually doesn't name
+the IP you connect to, so the tool pins the server's key instead:
+
+```sh
+nix run .#pve -- pin
+# prints the certificate's SHA-256 fingerprint and a line like
+# PVE_PINNED_PUBKEY=sha256//q0k...=
+```
+
+Check the fingerprint against the web UI (node → *System → Certificates*,
+`pve-ssl.pem`) and add the printed line to `deploy/pve.env`. With a CA-signed
+certificate or a URL that uses a name on the certificate, set `PVE_CA_FILE`
+instead. `PVE_INSECURE=1` skips verification (testing only).
+`VM_USER` must be an admin account from
 `users/default.nix`; cloud-init installs `VM_SSH_KEY_FILE` for it.
 
 **Image builds.** The image is `x86_64-linux` and NixOS builds it inside a

@@ -13,6 +13,8 @@
 #   pve token  <host>                      print /etc/ipfs-health/env via the guest agent
 #   pve exec   <host> -- CMD [ARGS...]     run a command in the VM via the guest agent
 #   pve passwd <host> [user]               set a login password via the guest agent
+#   pve pin                                show the Proxmox certificate and the
+#                                          PVE_PINNED_PUBKEY line to trust it
 #
 # Settings come from deploy/pve.env (or $PVE_CONFIG); see deploy/pve.env.example.
 
@@ -38,6 +40,7 @@ usage: pve <command> ...
   token  <host>                 print /etc/ipfs-health/env (guest agent)
   exec   <host> -- CMD [ARGS]   run a command in the VM (guest agent)
   passwd <host> [user]          set a login password (guest agent)
+  pin                           show Proxmox's TLS certificate and how to pin it
 Settings: deploy/pve.env (see deploy/pve.env.example), or $PVE_CONFIG.
 EOF
   exit 2
@@ -62,8 +65,13 @@ load_config() {
   PVE_BRIDGE="${PVE_BRIDGE:-vmbr0}"
   VM_USER="${VM_USER:-sysadmin}"
   VM_IPCONFIG="${VM_IPCONFIG:-ip=dhcp}"
+  [[ "$PVE_URL" == https://* ]] || die "PVE_URL must start with https:// (Proxmox only serves its API over HTTPS), got $PVE_URL"
   CURL_TLS=()
-  if [[ -n "${PVE_CA_FILE:-}" ]]; then
+  if [[ -n "${PVE_PINNED_PUBKEY:-}" ]]; then
+    # Trust exactly this server key. The certificate's name is not checked,
+    # which is what a self-signed Proxmox cert reached by IP needs.
+    CURL_TLS=(--insecure --pinnedpubkey "${PVE_PINNED_PUBKEY}")
+  elif [[ -n "${PVE_CA_FILE:-}" ]]; then
     CURL_TLS=(--cacert "${PVE_CA_FILE/#\~/$HOME}")
   elif [[ "${PVE_INSECURE:-0}" == 1 ]]; then
     CURL_TLS=(--insecure)
@@ -72,12 +80,26 @@ load_config() {
 
 # api METHOD PATH [curl args...]  -> prints .data as JSON
 api() {
-  local method="$1" path="$2"
+  local method="$1" path="$2" out rc=0
   shift 2
-  curl --silent --show-error --fail-with-body "${CURL_TLS[@]}" \
+  out="$(curl --silent --show-error --fail-with-body "${CURL_TLS[@]}" \
     -X "$method" \
     -H "Authorization: PVEAPIToken=${PVE_TOKEN_ID}=${PVE_TOKEN_SECRET}" \
-    "$@" "${PVE_URL%/}/api2/json${path}" | jq '.data'
+    "$@" "${PVE_URL%/}/api2/json${path}")" || rc=$?
+  case "$rc" in
+    0) ;;
+    60 | 51 | 90)
+      die "Proxmox's TLS certificate was not accepted. Run 'pve pin' and add the PVE_PINNED_PUBKEY line it prints to $CONFIG (or set PVE_CA_FILE, or use a URL with the name on the certificate)." ;;
+    6 | 7 | 28) die "cannot connect to $PVE_URL (curl error $rc). Check PVE_URL and that port 8006 is reachable from this Mac." ;;
+    22)
+      local msg
+      msg="$(jq -r '(.message // empty), (.errors // {} | to_entries[] | "\(.key): \(.value)")' <<<"$out" 2>/dev/null || true)"
+      die "Proxmox rejected $method $path: ${msg:-${out:0:300}}" ;;
+    *) die "request to Proxmox failed (curl error $rc): ${out:0:300}" ;;
+  esac
+  jq -e . >/dev/null 2>&1 <<<"$out" ||
+    die "Proxmox answered $method $path with something that is not JSON (is PVE_URL https://<host>:8006?): ${out:0:200}"
+  jq '.data' <<<"$out"
 }
 
 urlencode() { jq -rn --arg v "$1" '$v|@uri'; }
@@ -186,7 +208,7 @@ cmd_deploy() {
   spec="$(host_json "$host")"
   name="$(jq -r .name <<<"$spec")"
 
-  api GET /version >/dev/null || die "cannot reach the Proxmox API at $PVE_URL"
+  api GET /version >/dev/null
 
   local existing
   existing="$(vm_id "$name")"
@@ -317,6 +339,23 @@ cmd_passwd() {
   log "password set for $user"
 }
 
+cmd_pin() {
+  load_config
+  local hostport="${PVE_URL#https://}"
+  hostport="${hostport%%/*}"
+  [[ "$hostport" == *:* ]] || hostport="$hostport:8006"
+  local cert
+  cert="$(openssl s_client -connect "$hostport" -servername "${hostport%:*}" </dev/null 2>/dev/null |
+    openssl x509)" || die "could not read a certificate from $hostport"
+  echo "Certificate served by $hostport:" >&2
+  openssl x509 -noout -subject -issuer -enddate <<<"$cert" >&2
+  echo "SHA-256 fingerprint: $(openssl x509 -noout -fingerprint -sha256 <<<"$cert" | cut -d= -f2)" >&2
+  echo >&2
+  echo "Compare the fingerprint with Proxmox: node -> System -> Certificates -> pve-ssl.pem (Fingerprint)." >&2
+  echo "If it matches, add this line to $CONFIG:" >&2
+  echo "PVE_PINNED_PUBKEY=sha256//$(openssl x509 -noout -pubkey <<<"$cert" | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl base64)"
+}
+
 cmd_status() {
   load_config
   api GET "/cluster/resources?type=vm" | jq -r --arg n "${1:-}" \
@@ -367,5 +406,6 @@ case "${1:-}" in
     load_config
     cmd_passwd "$2" "${3:-}"
     ;;
+  pin) cmd_pin ;;
   *) usage ;;
 esac
