@@ -7,10 +7,10 @@
 #   5001, 8080    Kubo RPC API and gateway, localhost only
 #   22   tcp      SSH (server profile)
 #
-# One-time setup on the server after the first switch:
-#   create /etc/ipfs-health/env with API_TOKEN=... (see
-#   modules/nixos/services/ipfs-health.nix), then
-#   sudo systemctl restart ipfs-health
+# Runs as a Proxmox VE VM, deployed with `nix run .#pve-deploy -- ipfs`
+# (see README, "Deploying to Proxmox"). On first boot it creates its own
+# ipfs-health API token in /etc/ipfs-health/env; the deploy script reads it
+# back through the QEMU guest agent.
 { config, lib, ... }:
 
 {
@@ -20,10 +20,8 @@
     ../../users
   ];
 
-  networking = {
-    hostName = "ipfs";
-    domain = "peatross.net";
-  };
+  # Host name, VM layout, cloud-init and networking: hardware-configuration.nix.
+  networking.domain = "peatross.net";
 
   myModules = {
     core.locale.timeZone = "UTC";
@@ -31,13 +29,15 @@
     services = {
       kubo = {
         enable = true;
-        # Size this to the data disk once the real hardware is known.
+        # Keep below myModules.proxmoxVm.diskSize (hardware-configuration.nix).
         storageMax = "100GB";
       };
 
       ipfsHealth = {
         enable = true;
         openFirewall = true;
+        # Nobody logs in before first boot, so the VM makes its own token.
+        generateToken = true;
         # Values from the project's config/prod.env.example.
         settings = {
           MIN_PEERS = 10;

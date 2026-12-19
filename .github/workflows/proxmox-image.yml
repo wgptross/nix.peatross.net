@@ -1,0 +1,71 @@
+# Builds a host's Proxmox VE images on a GitHub-hosted x86_64 runner, so no
+# Linux builder is needed on the Mac. Run it from the Actions tab ("Run
+# workflow", pick the host) or `gh workflow run proxmox-image.yml -f host=ipfs`,
+# then `gh run download -n <host>-proxmox-images` and
+# `nix run .#pve -- deploy <host> --image <host>-proxmox.qcow2`.
+#
+# One-time setup: the ipfs-health flake input is a private repository.
+#   1. ssh-keygen -t ed25519 -N "" -f ipfs-deploy-key
+#   2. wgptross/ipfs.peatross.net -> Settings -> Deploy keys: add
+#      ipfs-deploy-key.pub (read-only).
+#   3. wgptross/nix.peatross.net -> Settings -> Secrets and variables ->
+#      Actions: add secret IPFS_REPO_DEPLOY_KEY with the private key.
+#   4. Delete both key files from the Mac.
+name: Proxmox image
+
+on:
+  workflow_dispatch:
+    inputs:
+      host:
+        description: Host to build (see `nix run .#pve -- hosts`)
+        required: true
+        default: ipfs
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      # The NixOS image builder runs a VM and needs /dev/kvm.
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            system-features = kvm nixos-test benchmark big-parallel
+
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.IPFS_REPO_DEPLOY_KEY }}
+
+      - name: Trust github.com host key
+        run: ssh-keyscan github.com >> ~/.ssh/known_hosts
+
+      - name: Check
+        run: nix flake check
+
+      - name: Build images
+        env:
+          HOST: ${{ inputs.host }}
+        run: |
+          nix build ".#${HOST}-proxmox-qcow2" -o qcow2
+          nix build ".#${HOST}-proxmox-vma" -o vma
+          mkdir images
+          cp -L qcow2/*.qcow2 vma/*.vma.zst images/
+          ls -lh images
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.host }}-proxmox-images
+          path: images/
+          retention-days: 7
+          compression-level: 0

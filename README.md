@@ -10,7 +10,7 @@ profile, adds its hardware configuration and sets whatever is unique to it.
 - Home Manager: `release-26.11` (follows the same nixpkgs)
 - ipfs-health: the `ipfs.peatross.net` repository (source for the `ipfs` host)
 
-> **All hosts are templates for now.** `desktop`, `laptop`, `server` and `ipfs` ship
+> **`desktop`, `laptop` and `server` are templates.** They ship
 > with placeholder hardware configurations. They evaluate and build, but they
 > refuse to be activated until you generate a real
 > `hardware-configuration.nix` on the target machine. See
@@ -27,6 +27,7 @@ profile, adds its hardware configuration and sets whatever is unique to it.
 - [Adding a host](#adding-a-host)
 - [Home Manager](#home-manager) and [accounts](#accounts-and-roles)
 - [The ipfs.peatross.net host](#the-ipfspeatrossnet-host)
+- [Deploying to Proxmox](#deploying-to-proxmox)
 - [Building, testing and applying](#building-testing-and-applying)
 - [Updating dependencies](#updating-dependencies)
 - [Rolling back](#rolling-back)
@@ -80,7 +81,9 @@ wins, without `mkForce`.
 | `packages/` | Local packages, built with `callPackage` (`sysinfo`, `ipfs-health`). |
 | `overlays/` | The overlay that exposes `packages/` as `pkgs.<name>`. |
 | `config/files/` | Plain dotfiles referenced from modules (e.g. `nvim/init.lua`). |
-| `config/scripts/` | Shell scripts that packages wrap (e.g. `sysinfo.sh`). |
+| `config/scripts/` | Shell scripts that packages and apps wrap (`sysinfo.sh`, `pve.sh`). |
+| `deploy/` | Proxmox deploy settings: `pve.env.example` (copy to the git-ignored `pve.env`). |
+| `.github/workflows/` | CI that builds Proxmox images on x86_64 runners. |
 
 ## How modules work
 
@@ -399,24 +402,193 @@ How the pieces fit:
 | 5001/tcp | Kubo RPC API | localhost only |
 | 8080/tcp | Kubo gateway | localhost only |
 
-The API token is the one secret and stays out of Git. On the server, after the
-first switch:
-
-```sh
-sudo install -d -m 0700 /etc/ipfs-health
-echo "API_TOKEN=$(openssl rand -hex 32)" | sudo tee /etc/ipfs-health/env >/dev/null
-sudo chmod 0600 /etc/ipfs-health/env
-sudo systemctl restart ipfs-health
-curl -s -H "Authorization: Bearer <token>" http://ipfs.peatross.net:9091/health
-```
-
-Until that file exists, `ipfs-health` fails to start (prod requires a token);
-Kubo runs regardless. If Kubo's `API.Authorizations` is turned on later, put
-`IPFS_API_AUTH=bearer:...` in the same file.
+The API token is the one secret and stays out of Git and the Nix store. With
+`generateToken = true` (set on this host) the VM creates
+`/etc/ipfs-health/env` with a random `API_TOKEN` on first boot if the file
+does not exist. Read it as described in
+[Deploying to Proxmox](#deploying-to-proxmox). To set your own
+token instead, overwrite the file and `systemctl restart ipfs-health`. If
+Kubo's `API.Authorizations` is turned on later, add
+`IPFS_API_AUTH=bearer:...` to the same file.
 
 Tune it in `hosts/ipfs/default.nix`: `storageMax` to fit the data disk,
 `settings.WATCH_CIDS` for content that must stay pinned, and
 `listenAddress` to bind the API to a LAN/VPN address only.
+
+## Deploying to Proxmox
+
+Hosts that run as Proxmox VE virtual machines (today: `ipfs`) are deployed
+from a disk image, so nobody needs a console or SSH to install them. The
+pipeline from the Mac is one tool, `nix run .#pve -- <command>`
+(`config/scripts/pve.sh`), which talks to the Proxmox API:
+
+```
+nix run .#pve -- deploy ipfs      build image → upload → create VM → resize → start → wait for IP
+nix run .#pve -- update ipfs      later changes: nixos-rebuild switch over SSH (VM builds itself)
+nix run .#pve -- status           VMs tagged "nixos", state and IP
+nix run .#pve -- token ipfs       read ipfs-health's API token through the guest agent
+nix run .#pve -- passwd ipfs      set the login's password through the guest agent
+nix run .#pve -- exec ipfs -- systemctl status ipfs-health
+nix run .#pve -- hosts            hosts that can be deployed this way
+```
+
+### What a Proxmox host is
+
+A host becomes deployable by importing `modules/nixos/hardware/proxmox-vm.nix`
+from its `hardware-configuration.nix` and sizing the VM:
+
+```nix
+# hosts/ipfs/hardware-configuration.nix
+{
+  imports = [ ../../modules/nixos/hardware/proxmox-vm.nix ];
+  myModules.proxmoxVm = { name = "ipfs"; cores = 2; memory = 4096; diskSize = 120; };
+}
+```
+
+That module (built on NixOS's own Proxmox image module) gives the VM:
+
+- one ext4 root labelled `nixos` on VirtIO disk 0, GRUB on SeaBIOS; partition
+  and file system grow to the virtual disk on boot,
+- the QEMU guest agent, so Proxmox sees the IP and can run commands,
+- cloud-init reading the VM's Cloud-Init drive (IP settings, one login's SSH
+  key and password); DHCP on every interface if it supplies no network,
+- systemd-networkd instead of NetworkManager,
+- two flake outputs, `<host>-proxmox-qcow2` and `<host>-proxmox-vma`, picked
+  up automatically for every host that imports the module.
+
+Accounts, SSH (keys only) and services come from the usual profile and
+modules. ipfs-health creates its own API token on first boot
+(`generateToken`), so no secret is baked into the image.
+
+### Adding a new service type
+
+1. Write the service as a module (e.g. `modules/nixos/services/gitea.nix`) and
+   add it to `modules/nixos/default.nix`.
+2. Create `hosts/gitea/hardware-configuration.nix` as above, with its own
+   `name`, size and optional fixed `vmid`.
+3. Create `hosts/gitea/default.nix`: import `./hardware-configuration.nix`,
+   `../../profiles/server.nix` and `../../users`, enable the service, set
+   `system.stateVersion`.
+4. Add `gitea = mkHost ./hosts/gitea;` to `nixosConfigurations` in
+   `flake.nix`, `git add`, `nix flake check`.
+5. `nix run .#pve -- deploy gitea`.
+
+### One-time setup
+
+**Proxmox (web UI).** Needs Proxmox VE 9 or later (qcow2 import).
+
+1. *Datacenter → Storage →* your directory storage (usually `local`) *→
+   Edit → Content:* add **Import**.
+2. *Datacenter → Permissions → Users → Add:* `deploy`, realm `pve`.
+3. *Permissions → Add → User Permission:* path `/`, user `deploy@pve`, role
+   `PVEAdmin`. (A narrower custom role works too: it needs VM allocate,
+   configure, power and guest-agent rights, `Datastore.AllocateSpace`,
+   `Datastore.AllocateTemplate`, `Datastore.Audit` and `SDN.Use`.)
+4. *Permissions → API Tokens → Add:* user `deploy@pve`, token ID `nix`,
+   **untick Privilege Separation**. Copy the secret; it is shown once.
+
+**Mac.**
+
+```sh
+mkdir -p ~/.config/pve && chmod 700 ~/.config/pve
+pbpaste > ~/.config/pve/token && chmod 600 ~/.config/pve/token   # the token secret
+cp deploy/pve.env.example deploy/pve.env                           # git-ignored
+$EDITOR deploy/pve.env    # PVE_URL, PVE_NODE, storages, bridge, VM_USER, SSH key
+```
+
+For TLS, download the Proxmox CA (`/etc/pve/pve-root-ca.pem`, also under the
+node's *System → Certificates*) to `~/.config/pve/pve-root-ca.pem`, or set
+`PVE_INSECURE=1` while testing. `VM_USER` must be an admin account from
+`users/default.nix`; cloud-init installs `VM_SSH_KEY_FILE` for it.
+
+**Image builds.** The image is `x86_64-linux` and NixOS builds it inside a
+small VM, so it needs an x86_64 Linux builder with KVM. The ad-hoc
+`nix run nixpkgs#darwin.linux-builder` only builds `aarch64-linux`, so it
+cannot build these images (it also leaves `keys/` and `nixos.qcow2` in the
+current directory; both are git-ignored). Choose one:
+
+- **GitHub Actions (recommended).** `.github/workflows/proxmox-image.yml`
+  builds on GitHub's x86_64 runners. One-time: a read-only deploy key for the
+  private `ipfs.peatross.net` repo as the `IPFS_REPO_DEPLOY_KEY` secret (steps
+  in the file). Then:
+
+  ```sh
+  gh workflow run proxmox-image.yml -f host=ipfs
+  gh run watch
+  gh run download -n ipfs-proxmox-images
+  nix run .#pve -- deploy ipfs --image ipfs-proxmox.qcow2
+  ```
+
+- **nix-darwin builder with Rosetta** (Apple Silicon). Then
+  `nix run .#pve -- deploy ipfs` builds locally. There is no real KVM under
+  Rosetta, so the image step is emulated and slow (an hour or more):
+
+  ```nix
+  nix.linux-builder = {
+    enable = true;
+    systems = [ "x86_64-linux" "aarch64-linux" ];
+    supportedFeatures = [ "kvm" "benchmark" "big-parallel" "nixos-test" ];
+    config = {
+      virtualisation.rosetta.enable = true;
+      virtualisation.cores = 6;
+      virtualisation.darwin-builder = { diskSize = 60 * 1024; memorySize = 8 * 1024; };
+    };
+  };
+  ```
+
+- **Any x86_64 Linux machine with Nix and KVM**: `nix build .#ipfs-proxmox-qcow2`
+  there, copy the file to the Mac, `deploy --image`.
+
+Only the first deployment needs an image. Updates (`pve update`) build on the
+VM itself, so the Mac needs no Linux builder for them.
+
+### Deploy, then update
+
+```sh
+nix run .#pve -- deploy ipfs
+#  ==> uploading 870M to local as ipfs-1a2b3c4d5e6f.qcow2
+#  ==> creating VM 105 (ipfs): 2 vCPU, 4096 MiB, 120 GiB
+#  ==> VM 105 (ipfs) is up at 10.0.0.50
+nix run .#pve -- passwd ipfs        # sysadmin's password, needed for sudo
+nix run .#pve -- token ipfs         # API_TOKEN=...
+curl -s -H "Authorization: Bearer <token>" http://10.0.0.50:9091/health
+```
+
+- `deploy` refuses if a VM with that name exists. `--replace` destroys it and
+  its disks (it asks you to type the name), which also loses the IPFS repo
+  and node identity; normally use `update` instead.
+- `--vmid N` (or `myModules.proxmoxVm.vmid`) fixes the VM ID; otherwise the
+  next free ID is used. `--no-start` stops after creating the VM.
+- Uploads are named by content hash, so re-deploying the same build skips
+  the upload. Old images stay in the Import storage until you delete them.
+
+```sh
+$EDITOR hosts/ipfs/default.nix
+nix flake check
+nix run .#pve -- update ipfs --action test    # activate until reboot
+nix run .#pve -- update ipfs                  # switch (permanent)
+```
+
+`update` finds the VM's IP through the guest agent and runs
+`nixos-rebuild <action> --flake .#ipfs --target-host sysadmin@<ip>
+--build-host sysadmin@<ip> --sudo --ask-sudo-password`. Evaluation, and
+fetching the private app repository, happen on the Mac. `--build-local` builds
+on the Mac instead (needs the x86_64 builder); `--target user@host` skips the
+Proxmox lookup. Rollback works as usual: `--action switch` after
+`git revert`, or `sudo nixos-rebuild switch --rollback` on the VM.
+
+### Without the tool
+
+The same image can be imported by hand. Web UI: upload `ipfs-proxmox.qcow2` to
+*local → Import*, create a VM with SeaBIOS and QEMU Agent on and no disk, add
+a **VirtIO Block** disk *Import from* the upload, resize it, add a CloudInit
+drive, set the Cloud-Init user/key/IP, put `virtio0` first in the boot order,
+start. Shell on the Proxmox host: copy `vzdump-qemu-ipfs.vma.zst` to
+`/var/lib/vz/dump/` and `qmrestore <file> <vmid> --unique`, then
+`qm resize <vmid> virtio0 120G`, `qm set <vmid> --ciuser sysadmin --sshkeys key.pub --ipconfig0 ip=dhcp`,
+`qm start <vmid>`. The guest agent equivalents of the tool's helpers are
+`qm guest exec <vmid> -- cat /etc/ipfs-health/env` and
+`qm guest passwd <vmid> sysadmin`.
 
 ## Building, testing and applying
 
@@ -443,6 +615,7 @@ nix flake update
 `nix flake check` runs these checks:
 
 - `formatting`: fails if any `.nix` file differs from `nix fmt` output.
+- `pve`: builds the deploy tool, which runs shellcheck on `config/scripts/pve.sh`.
 - `eval-<host>`: forces full evaluation of each host (option conflicts,
   assertions, missing packages) without downloading or building it.
 - `sysinfo`, `ipfs-health`: build the local packages, including ipfs-health's
@@ -565,6 +738,7 @@ never as Nix strings. Put the integration in its own module, e.g.
 | `hardware.graphics.enable` | `hardware/graphics.nix` | Mesa OpenGL/Vulkan incl. 32-bit |
 | `hardware.powerManagement.enable` | `hardware/power-management.nix` | power-profiles-daemon, UPower, thermald, lid actions |
 | `hardware.placeholder.enable` | `hardware/placeholder.nix` | Template-host guard (see [Adding a host](#adding-a-host)) |
+| `proxmoxVm.*` (`name`, `cores`, `memory`, `diskSize`, `vmid`, `tags`) | `hardware/proxmox-vm.nix` | Proxmox VM layout and images; imported by a host, not by `default.nix` (see [Deploying to Proxmox](#deploying-to-proxmox)) |
 | `services.firewall.enable`, `.allowPing` | `services/firewall.nix` | nftables firewall policy |
 | `services.openssh.enable` | `services/openssh.nix` | sshd, keys only, no root login, port 22 open |
 | `services.nodeExporter.enable`, `.openFirewall` | `services/node-exporter.nix` | Prometheus node exporter on 9100 |

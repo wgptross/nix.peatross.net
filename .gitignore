@@ -19,3 +19,16 @@ id_ed25519*
 *~
 .vscode/
 .idea/
+
+# darwin.linux-builder state, if started from this directory
+# (keys/ holds the builder's private SSH key)
+keys/
+nixos.qcow2
+
+# Built images
+*.qcow2
+*.vma
+*.vma.zst
+
+# Proxmox deploy settings (copy deploy/pve.env.example)
+deploy/pve.env

@@ -17,6 +17,9 @@
 #   myModules.services.ipfsHealth.openFirewall     Open the listen port.
 #   myModules.services.ipfsHealth.environmentFile  File with API_TOKEN (and
 #                                                  IPFS_API_AUTH if used).
+#   myModules.services.ipfsHealth.generateToken    On first start, create
+#                                                  environmentFile with a random
+#                                                  API_TOKEN if it is missing.
 #   myModules.services.ipfsHealth.settings         Other variables (MIN_PEERS,
 #                                                  WATCH_CIDS, ...); see the
 #                                                  ipfs.peatross.net README.
@@ -62,6 +65,17 @@ in
       description = "Root-only file holding API_TOKEN=... (and IPFS_API_AUTH if Kubo auth is on).";
     };
 
+    generateToken = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Create `environmentFile` with a random API_TOKEN on first start if it
+        does not exist, so the service works on a machine nobody has logged in
+        to. The token never enters the Nix store; read it on the machine (or
+        through the QEMU guest agent) and replace it at any time.
+      '';
+    };
+
     settings = lib.mkOption {
       type = lib.types.attrsOf (
         lib.types.oneOf [
@@ -88,13 +102,34 @@ in
       RUST_LOG = lib.mkDefault "ipfs_health=info";
     };
 
+    systemd.services.ipfs-health-token = lib.mkIf cfg.generateToken {
+      description = "Create the ipfs-health API token if missing";
+      wantedBy = [ "ipfs-health.service" ];
+      before = [ "ipfs-health.service" ];
+      unitConfig.ConditionPathExists = "!${cfg.environmentFile}";
+      serviceConfig = {
+        Type = "oneshot";
+        UMask = "0077";
+      };
+      path = [
+        pkgs.coreutils
+        pkgs.openssl
+      ];
+      script = ''
+        install -d -m 0700 "$(dirname ${lib.escapeShellArg cfg.environmentFile})"
+        echo "API_TOKEN=$(openssl rand -hex 32)" > ${lib.escapeShellArg cfg.environmentFile}.tmp
+        mv ${lib.escapeShellArg cfg.environmentFile}.tmp ${lib.escapeShellArg cfg.environmentFile}
+      '';
+    };
+
     systemd.services.ipfs-health = {
       description = "IPFS (Kubo) health/status API";
       wantedBy = [ "multi-user.target" ];
       after = [
         "network-online.target"
         "ipfs.service"
-      ];
+      ]
+      ++ lib.optional cfg.generateToken "ipfs-health-token.service";
       wants = [ "network-online.target" ];
 
       environment = {

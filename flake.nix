@@ -43,6 +43,31 @@
 
       # Build one NixOS host. Every host gets the same base: the module tree,
       # Home Manager, and the local overlay. The host directory decides the rest.
+      # The Proxmox deploy tool (config/scripts/pve.sh); shellcheck runs at build.
+      pveTool =
+        pkgs:
+        pkgs.writeShellApplication {
+          name = "pve";
+          runtimeInputs = with pkgs; [
+            coreutils
+            curl
+            jq
+            nixos-rebuild-ng
+            openssh
+          ];
+          text = builtins.readFile ./config/scripts/pve.sh;
+        };
+
+      # <host>-proxmox-qcow2 and <host>-proxmox-vma for every host that
+      # imports modules/nixos/hardware/proxmox-vm.nix.
+      proxmoxImages = lib.concatMapAttrs (
+        name: host:
+        lib.optionalAttrs (host.config.myModules ? proxmoxVm) {
+          "${name}-proxmox-qcow2" = host.config.system.build.qcow2;
+          "${name}-proxmox-vma" = host.config.system.build.VMA;
+        }
+      ) self.nixosConfigurations;
+
       mkHost =
         hostDir:
         lib.nixosSystem {
@@ -79,9 +104,22 @@
 
       overlays.default = import ./overlays { inherit inputs; };
 
-      packages = forLinuxSystems (pkgs: {
-        sysinfo = pkgs.callPackage ./packages/sysinfo { };
-        ipfs-health = pkgs.callPackage ./packages/ipfs-health { src = inputs.ipfs-health; };
+      packages = forLinuxSystems (
+        pkgs:
+        {
+          sysinfo = pkgs.callPackage ./packages/sysinfo { };
+          ipfs-health = pkgs.callPackage ./packages/ipfs-health { src = inputs.ipfs-health; };
+        }
+        // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") proxmoxImages
+      );
+
+      # `nix run .#pve -- <command>`: build, deploy and update Proxmox VMs.
+      apps = forAllSystems (pkgs: {
+        pve = {
+          type = "app";
+          program = lib.getExe (pveTool pkgs);
+          meta.description = "Build, deploy and update NixOS hosts on Proxmox VE";
+        };
       });
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt-tree);
@@ -89,6 +127,7 @@
       checks = forAllSystems (
         pkgs:
         {
+          pve = pveTool pkgs;
           # Fails if any .nix file is not formatted. Fix with `nix fmt`.
           formatting =
             pkgs.runCommand "check-formatting"
