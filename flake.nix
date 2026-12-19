@@ -1,0 +1,111 @@
+{
+  description = "Modular NixOS configuration for nix.peatross.net";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
+
+    home-manager = {
+      url = "github:nix-community/home-manager/release-26.11";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+
+  outputs =
+    {
+      self,
+      nixpkgs,
+      home-manager,
+      ...
+    }@inputs:
+    let
+      inherit (nixpkgs) lib;
+
+      # Systems for which the formatter and checks are exported. NixOS hosts
+      # declare their own platform in their hardware configuration.
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "aarch64-darwin"
+      ];
+      linuxSystems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
+      forAllSystems = f: lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      forLinuxSystems = f: lib.genAttrs linuxSystems (system: f nixpkgs.legacyPackages.${system});
+
+      # Build one NixOS host. Every host gets the same base: the module tree,
+      # Home Manager, and the local overlay. The host directory decides the rest.
+      mkHost =
+        hostDir:
+        lib.nixosSystem {
+          specialArgs = { inherit inputs; };
+          modules = [
+            hostDir
+            ./modules/nixos
+            home-manager.nixosModules.home-manager
+            {
+              nixpkgs.overlays = [ self.overlays.default ];
+              home-manager = {
+                useGlobalPkgs = true;
+                useUserPackages = true;
+                backupFileExtension = "hm-backup";
+                extraSpecialArgs = { inherit inputs; };
+                sharedModules = [ ./modules/home-manager ];
+              };
+            }
+          ];
+        };
+    in
+    {
+      # Explicit host list: one line per machine.
+      nixosConfigurations = {
+        desktop = mkHost ./hosts/desktop;
+        laptop = mkHost ./hosts/laptop;
+        server = mkHost ./hosts/server;
+      };
+
+      # Reusable module trees, for use from other flakes.
+      nixosModules.default = ./modules/nixos;
+      homeModules.default = ./modules/home-manager;
+
+      overlays.default = import ./overlays;
+
+      packages = forLinuxSystems (pkgs: {
+        sysinfo = pkgs.callPackage ./packages/sysinfo { };
+      });
+
+      formatter = forAllSystems (pkgs: pkgs.nixfmt-tree);
+
+      checks = forAllSystems (
+        pkgs:
+        {
+          # Fails if any .nix file is not formatted. Fix with `nix fmt`.
+          formatting =
+            pkgs.runCommand "check-formatting"
+              {
+                nativeBuildInputs = [ pkgs.nixfmt-tree ];
+              }
+              ''
+                cp -r ${self} src && chmod -R u+w src && cd src
+                treefmt --ci --no-cache
+                touch $out
+              '';
+        }
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) sysinfo;
+        }
+        # `nix flake check` alone does not fully evaluate NixOS systems. These
+        # checks force each host's complete evaluation (option conflicts,
+        # assertions, missing packages) without building or downloading it.
+        // lib.mapAttrs' (
+          name: host:
+          lib.nameValuePair "eval-${name}" (
+            pkgs.writeText "eval-${name}" (
+              builtins.unsafeDiscardStringContext host.config.system.build.toplevel.drvPath
+            )
+          )
+        ) self.nixosConfigurations
+      );
+    };
+}

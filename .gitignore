@@ -1,0 +1,21 @@
+# Nix build outputs
+result
+result-*
+.direnv/
+
+# Secrets: never commit these. Use a secrets manager (see README).
+*.key
+*.pem
+secrets/*.plain
+id_rsa*
+id_ed25519*
+!*.pub
+.env
+.env.*
+
+# Editor and OS clutter
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/
