@@ -5,7 +5,7 @@
   imports = [
     ./hardware-configuration.nix
     ../../profiles/laptop.nix
-    ../../users/nathan
+    ../../users
   ];
 
   networking.hostName = "laptop";

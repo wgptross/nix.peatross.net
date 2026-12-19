@@ -6,6 +6,7 @@
 # own.
 {
   imports = [
+    ./core/accounts.nix
     ./core/boot.nix
     ./core/locale.nix
     ./core/networking.nix

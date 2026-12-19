@@ -24,7 +24,7 @@ profile, adds its hardware configuration and sets whatever is unique to it.
 - [Creating a module](#creating-a-module)
 - [Creating a profile](#creating-a-profile)
 - [Adding a host](#adding-a-host)
-- [Home Manager](#home-manager)
+- [Home Manager](#home-manager) and [accounts](#accounts-and-roles)
 - [Building, testing and applying](#building-testing-and-applying)
 - [Updating dependencies](#updating-dependencies)
 - [Rolling back](#rolling-back)
@@ -43,7 +43,7 @@ flake.nix ──► mkHost hosts/<name>
                  └── hosts/<name>/default.nix
                         ├── ./hardware-configuration.nix   (machine facts)
                         ├── profiles/<type>.nix            (turns modules on)
-                        ├── users/<user>                   (account + home.nix)
+                        ├── users                          (account roster + shared home)
                         └── host-specific settings
 ```
 
@@ -73,8 +73,8 @@ wins, without `mkForce`.
 | `modules/home-manager/applications/` | Per-user Git, Neovim, tmux. |
 | `modules/home-manager/desktop/` | Per-user graphical apps (kitty). |
 | `profiles/` | `minimal`, `server`, `desktop`, `laptop`: compositions of modules. |
-| `users/<name>/default.nix` | NixOS user account and the hook to that user's Home Manager config. |
-| `users/<name>/home.nix` | The user's Home Manager configuration. |
+| `users/default.nix` | Account roster: every login, its role and SSH keys. |
+| `users/home/default.nix` | Home Manager baseline shared by every human account. |
 | `packages/` | Local packages, built with `callPackage`. |
 | `overlays/` | The overlay that exposes `packages/` as `pkgs.<name>`. |
 | `config/files/` | Plain dotfiles referenced from modules (e.g. `nvim/init.lua`). |
@@ -107,7 +107,7 @@ Conventions:
   changes nothing; enabling it applies its config; disabling it removes it.
 - **Native options first.** Modules set upstream NixOS/Home Manager options.
   Custom options exist only for the on/off switch and for a few real choices
-  (e.g. `myModules.core.locale.timeZone`, `myModules.applications.docker.users`).
+  (e.g. `myModules.core.locale.timeZone`, `myModules.accounts`).
 - **Defaults inside modules.** Values a host may want to change are set with
   `lib.mkDefault`.
 - **One import point.** `modules/nixos/default.nix` and
@@ -129,14 +129,17 @@ In a host (or a profile):
 }
 ```
 
-For a single user (Home Manager):
+For every human account (Home Manager):
 
 ```nix
-# users/nathan/home.nix
+# users/home/default.nix
 {
   myHome.applications.tmux.enable = true;
 }
 ```
+
+For one account only, add the setting to that account in `users/default.nix`
+through `home-manager.users.<name>` (see [Accounts and roles](#accounts-and-roles)).
 
 List every custom option a host currently has set:
 
@@ -208,7 +211,7 @@ Existing profiles:
 | --- | --- | --- |
 | `minimal.nix` | `modules/nixos` | systemd-boot, locale, NetworkManager, Nix settings, security baseline, essential utilities, firewall |
 | `server.nix` | `minimal.nix` | OpenSSH (keys only), Docker, server utilities, monitoring tools, node exporter |
-| `desktop.nix` | `minimal.nix` | KDE Plasma 6, fonts, PipeWire audio, Bluetooth, graphics, browsers, desktop apps, development tools, kitty for users |
+| `desktop.nix` | `minimal.nix` | KDE Plasma 6, fonts, PipeWire audio, Bluetooth, graphics, browsers, desktop apps, development tools, kitty for every human account |
 | `laptop.nix` | `desktop.nix` | power-profiles-daemon, UPower, lid handling, no ping replies |
 
 ## Adding a host
@@ -234,7 +237,7 @@ On the new machine, after a standard NixOS install (or from the installer):
      imports = [
        ./hardware-configuration.nix
        ../../profiles/desktop.nix
-       ../../users/nathan
+       ../../users
      ];
 
      networking.hostName = "workstation";
@@ -298,27 +301,60 @@ Split of responsibilities:
 - **Home Manager modules**: one user's shell, prompt, Git identity, editor,
   terminal, dotfiles and environment variables.
 
-### Adding a user
+### Accounts and roles
 
-1. Create `users/alice/default.nix` (the NixOS account):
+This repository is for shared, enterprise-managed machines, so accounts are
+role-based rather than personal. `users/default.nix` is the single roster;
+every host that imports `../../users` gets all of its accounts.
+`modules/nixos/core/accounts.nix` turns each entry into a NixOS user, its
+groups, sudo rules and (for people) a Home Manager configuration.
 
-   ```nix
-   { config, lib, pkgs, ... }:
+| Role | Groups / privileges | Home Manager | Intended for |
+| --- | --- | --- | --- |
+| `admin` | `wheel` (sudo **with** password), `systemd-journal`, `docker`, `networkmanager` | yes | System administrators |
+| `operator` | `systemd-journal`, `docker`; no sudo | yes | People who run and restart workloads |
+| `auditor` | `systemd-journal`; no sudo, no Docker | yes | Security and compliance review |
+| `deploy` | Passwordless sudo, Nix trusted user; SSH keys only; bash | no | CI/CD and `nixos-rebuild --target-host` |
 
-   {
-     users.users.alice = {
-       isNormalUser = true;
-       extraGroups = [ "wheel" ];
-       shell = pkgs.zsh;
-     };
+`docker` is only added when Docker is enabled on the host. Docker group
+membership and the `deploy` account are both root-equivalent: protect those
+SSH keys like root credentials.
 
-     home-manager.users.alice = ./home.nix;
-   }
-   ```
+The roster ships with role examples (`sysadmin`, `sysadmin2`, `ops`,
+`auditor`, `deploy`). Replace them with real logins, one per person, so every
+action is attributable.
 
-2. Create `users/alice/home.nix`, enable the `myHome.*` modules wanted and set
-   `home.stateVersion`.
-3. Import `../../users/alice` from each host that should have the account.
+Adding a person:
+
+```nix
+# users/default.nix
+myModules.accounts.jdoe = {
+  role = "admin";
+  description = "Jane Doe";
+  sshKeys = [ "ssh-ed25519 AAAA... jdoe@laptop" ];   # public key only
+  git = {
+    name = "Jane Doe";
+    email = "jdoe@example.com";
+  };
+};
+```
+
+Other per-account options: `extraGroups` (groups beyond the role) and
+`homeManager` (turn the shared Home Manager setup on or off). After the first
+deploy, set the password on the machine with `sudo passwd jdoe`, or manage it
+with a secrets manager (see [Secrets](#secrets)). Removing an entry removes the
+account from every host on the next switch (with the default
+`users.mutableUsers = true`, its home directory is kept).
+
+A host can give one account extra Home Manager settings:
+
+```nix
+home-manager.users.jdoe.myHome.desktop.kitty.enable = true;
+```
+
+To give a host a different set of accounts, split the roster (for example
+`users/admins.nix`, `users/app-team.nix`) and import only the files that host
+needs.
 
 Dotfiles that are easier to keep as plain files go in `config/files/` and are
 linked from a module, as `modules/home-manager/applications/neovim.nix` does
@@ -375,7 +411,7 @@ Work from safest to most invasive:
 To build a host on another machine and push it over SSH:
 
 ```sh
-nixos-rebuild switch --flake .#server --target-host nathan@server --sudo
+nixos-rebuild switch --flake .#server --target-host deploy@server --sudo
 ```
 
 On macOS, `nix fmt` and `nix flake check` work for the non-NixOS checks, but
@@ -427,7 +463,7 @@ Nix expression ends up world-readable in `/nix/store`.
 - **Never commit** passwords, password hashes, private SSH keys, API tokens or
   `.env` files. `.gitignore` blocks common key and env file names, but it is a
   safety net, not a policy.
-- **Public SSH keys are fine** in `users.users.<name>.openssh.authorizedKeys.keys`.
+- **Public SSH keys are fine** in `myModules.accounts.<name>.sshKeys`.
 - **User passwords** are set on the machine with `passwd` after the first
   install (`users.mutableUsers = true` in the minimal profile).
 
@@ -450,6 +486,7 @@ never as Nix strings. Put the integration in its own module, e.g.
 
 | Option | Module | What it does |
 | --- | --- | --- |
+| `accounts.<name>` (`role`, `description`, `sshKeys`, `extraGroups`, `homeManager`, `git`) | `core/accounts.nix` | Role-based user accounts (see [Accounts and roles](#accounts-and-roles)) |
 | `core.boot.enable`, `.configurationLimit` | `core/boot.nix` | systemd-boot on UEFI, tmp cleaned on boot |
 | `core.locale.enable`, `.timeZone`, `.locale` | `core/locale.nix` | Time zone (default America/Denver), locale, console keymap |
 | `core.networking.enable` | `core/networking.nix` | NetworkManager, systemd-resolved |
@@ -459,7 +496,7 @@ never as Nix strings. Put the integration in its own module, e.g.
 | `applications.browsers.enable`, `.chromium` | `applications/browsers.nix` | Firefox, optionally Chromium |
 | `applications.desktopApps.enable` | `applications/desktop-apps.nix` | LibreOffice, Thunderbird, mpv, VLC |
 | `applications.development.enable` | `applications/development.nix` | Compilers, make, jq, ripgrep, neovim, nil, nixfmt, direnv |
-| `applications.docker.enable`, `.users` | `applications/docker.nix` | Docker with weekly prune; listed users join `docker` |
+| `applications.docker.enable` | `applications/docker.nix` | Docker with weekly prune; admins and operators join `docker` |
 | `applications.monitoringTools.enable` | `applications/monitoring-tools.nix` | btop, iotop, iftop, lm_sensors, smartmontools, sysstat |
 | `applications.serverUtilities.enable` | `applications/server-utilities.nix` | dig, mtr, tcpdump, ncdu, tmux, `sysinfo` |
 | `desktop.kde.enable` | `desktop/kde.nix` | Plasma 6 on Wayland, SDDM, printing |
