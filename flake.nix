@@ -59,13 +59,12 @@
           text = builtins.readFile ./config/scripts/pve.sh;
         };
 
-      # <host>-proxmox-qcow2 and <host>-proxmox-vma for every host that
-      # imports modules/nixos/hardware/proxmox-vm.nix.
+      # <host>-image (a qcow2 disk) for every host that imports
+      # modules/nixos/hardware/proxmox-vm.nix.
       proxmoxImages = lib.concatMapAttrs (
         name: host:
         lib.optionalAttrs (host.config.myModules ? proxmoxVm) {
-          "${name}-proxmox-qcow2" = host.config.system.build.qcow2;
-          "${name}-proxmox-vma" = host.config.system.build.VMA;
+          "${name}-image" = host.config.system.build.qcow2;
         }
       ) self.nixosConfigurations;
 
@@ -115,13 +114,37 @@
       );
 
       # `nix run .#pve -- <command>`: build, deploy and update Proxmox VMs.
-      apps = forAllSystems (pkgs: {
-        pve = {
-          type = "app";
-          program = lib.getExe (pveTool pkgs);
-          meta.description = "Build, deploy and update NixOS hosts on Proxmox VE";
-        };
-      });
+      apps = forAllSystems (
+        pkgs:
+        {
+          pve = {
+            type = "app";
+            program = lib.getExe (pveTool pkgs);
+            meta.description = "Build, deploy and update NixOS hosts on Proxmox VE";
+          };
+        }
+        # `nix run .#linux-builder`: a Linux build VM for Apple Silicon Macs that
+        # builds x86_64-linux through Rosetta (needed for the Proxmox images).
+        // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "aarch64-darwin") {
+          linux-builder = {
+            type = "app";
+            program = lib.getExe (
+              pkgs.darwin.linux-builder-vz.override {
+                modules = [
+                  {
+                    virtualisation.cores = 6;
+                    virtualisation.darwin-builder = {
+                      memorySize = 8 * 1024;
+                      diskSize = 60 * 1024;
+                    };
+                  }
+                ];
+              }
+            );
+            meta.description = "Linux builder VM (aarch64 + x86_64 via Rosetta)";
+          };
+        }
+      );
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt-tree);
 

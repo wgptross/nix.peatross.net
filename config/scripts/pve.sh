@@ -1,22 +1,13 @@
-# pve: build, deploy and update NixOS hosts as Proxmox VE virtual machines.
-# Packaged by flake.nix as `nix run .#pve -- <command>`; writeShellApplication
-# adds the shebang, `set -euo pipefail` and the tools it needs (curl, jq,
-# ssh, nixos-rebuild).
+# pve: put a NixOS host from this repo onto Proxmox VE, and update it later.
+# Packaged by flake.nix as `nix run .#pve -- <command>`.
 #
-#   pve hosts                              list hosts that can run on Proxmox
-#   pve build  <host>                      build the host's qcow2 image
-#   pve deploy <host> [--image FILE] [--vmid N] [--replace] [--no-start]
-#                                          upload image, create VM, start it
-#   pve update <host> [--action switch|boot|test|dry-activate] [--build-local]
-#                                          push the current config over SSH
-#   pve status [<host>]                    VMs, state and IP addresses
-#   pve token  <host>                      print /etc/ipfs-health/env via the guest agent
-#   pve exec   <host> -- CMD [ARGS...]     run a command in the VM via the guest agent
-#   pve passwd <host> [user]               set a login password via the guest agent
-#   pve pin                                show the Proxmox certificate and the
-#                                          PVE_PINNED_PUBKEY line to trust it
+#   pve deploy <host> [--image FILE] [--vmid N]   build the image, upload it, create and start the VM
+#   pve update <host>                             apply config changes over SSH
+#   pve token  <host>                             print ipfs-health's API token
+#   pve passwd <host>                             set the login's password (for sudo)
+#   pve pin                                       trust Proxmox's self-signed certificate
 #
-# Settings come from deploy/pve.env (or $PVE_CONFIG); see deploy/pve.env.example.
+# Settings: deploy/pve.env (copy deploy/pve.env.example).
 
 FLAKE="${PVE_FLAKE:-.}"
 CONFIG="${PVE_CONFIG:-$FLAKE/deploy/pve.env}"
@@ -29,19 +20,13 @@ log() { echo "==> $*" >&2; }
 
 usage() {
   cat >&2 <<'EOF'
-usage: pve <command> ...
-  hosts                         hosts that can run as Proxmox VMs
-  build  <host>                 build the host's qcow2 image
-  deploy <host> [--image FILE] [--vmid N] [--replace] [--no-start]
-                                upload image, create the VM, start it
-  update <host> [--action switch|boot|test|dry-activate] [--build-local] [--target USER@HOST]
-                                apply the current config over SSH
-  status [<host>]               VMs tagged nixos (or one host): ID, state, IP
-  token  <host>                 print /etc/ipfs-health/env (guest agent)
-  exec   <host> -- CMD [ARGS]   run a command in the VM (guest agent)
-  passwd <host> [user]          set a login password (guest agent)
-  pin                           show Proxmox's TLS certificate and how to pin it
-Settings: deploy/pve.env (see deploy/pve.env.example), or $PVE_CONFIG.
+usage: nix run .#pve -- <command>
+  deploy <host> [--image FILE] [--vmid N]   build image, upload, create and start the VM
+  update <host>                             apply config changes over SSH
+  token  <host>                             print ipfs-health's API token
+  passwd <host>                             set the login's password (needed for sudo)
+  pin                                       trust Proxmox's self-signed certificate
+Settings: deploy/pve.env (copy deploy/pve.env.example).
 EOF
   exit 2
 }
@@ -122,16 +107,7 @@ wait_task() {
 host_json() {
   local host="$1"
   nix eval --json "$FLAKE#nixosConfigurations.$host.config.myModules.proxmoxVm" 2>/dev/null ||
-    die "host '$host' not found, or it does not import modules/nixos/hardware/proxmox-vm.nix (see: pve hosts)"
-}
-
-list_hosts() {
-  nix eval --json "$FLAKE#nixosConfigurations" --apply builtins.attrNames | jq -r '.[]' |
-    while read -r h; do
-      if nix eval "$FLAKE#nixosConfigurations.$h.config.myModules" --apply 'm: m ? proxmoxVm' 2>/dev/null | grep -q true; then
-        echo "$h"
-      fi
-    done
+    die "host '$host' not found, or it does not import modules/nixos/hardware/proxmox-vm.nix"
 }
 
 # vm_id NAME -> VM ID of the VM with that name, empty if none
@@ -184,20 +160,18 @@ agent_exec() {
 
 build_image() {
   local host="$1" out
-  log "building $host image (needs an x86_64-linux builder with KVM; see README)"
-  out="$(nix build --no-link --print-out-paths "$FLAKE#$host-proxmox-qcow2")" ||
-    die "build failed; build it in CI instead and pass --image FILE (README, 'Deploying to Proxmox')"
+  log "building the $host image (x86_64-linux: on a Mac this runs on the Linux builder, see README)"
+  out="$(nix build --no-link --print-out-paths "$FLAKE#packages.x86_64-linux.$host-image")" ||
+    die "image build failed. On a Mac, is 'nix run .#linux-builder' running, with x86_64-linux in nix.conf's builders line? (README, 'Deploying to Proxmox')"
   echo "$out"/*.qcow2
 }
 
 cmd_deploy() {
-  local host="" image="" vmid="" replace=0 start=1
+  local host="" image="" vmid=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --image) image="$2"; shift 2 ;;
       --vmid) vmid="$2"; shift 2 ;;
-      --replace) replace=1; shift ;;
-      --no-start) start=0; shift ;;
       -*) die "unknown option $1" ;;
       *) host="$1"; shift ;;
     esac
@@ -213,18 +187,8 @@ cmd_deploy() {
   local existing
   existing="$(vm_id "$name")"
   [[ "$existing" != MULTIPLE ]] || die "more than one VM is named '$name'; fix that in Proxmox first"
-  if [[ -n "$existing" ]]; then
-    if [[ "$replace" != 1 ]]; then
-      die "VM '$name' already exists (ID $existing). Use 'pve update $host' to change its config, or --replace to destroy and recreate it."
-    fi
-    echo "This DESTROYS VM $existing ('$name') and its disks, including all data on them." >&2
-    read -r -p "Type the VM name to confirm: " answer
-    [[ "$answer" == "$name" ]] || die "not confirmed"
-    if [[ "$(api GET "/nodes/$PVE_NODE/qemu/$existing/status/current" | jq -r .status)" == running ]]; then
-      wait_task "$(api POST "/nodes/$PVE_NODE/qemu/$existing/status/stop")" "stopping VM $existing"
-    fi
-    wait_task "$(api DELETE "/nodes/$PVE_NODE/qemu/$existing?purge=1&destroy-unreferenced-disks=1")" "deleting VM $existing"
-  fi
+  [[ -z "$existing" ]] ||
+    die "VM '$name' already exists (ID $existing). Use 'pve update $host' to change it, or delete the VM in Proxmox first."
 
   [[ -n "$image" ]] || image="$(build_image "$host")"
   [[ -f "$image" ]] || die "image not found: $image"
@@ -282,10 +246,6 @@ cmd_deploy() {
     --data-urlencode disk=virtio0 \
     --data-urlencode "size=$(jq -r .diskSize <<<"$spec")G")" "disk resize"
 
-  if [[ "$start" != 1 ]]; then
-    log "VM $vmid created, not started (--no-start)"
-    return 0
-  fi
   wait_task "$(api POST "/nodes/$PVE_NODE/qemu/$vmid/status/start")" "VM start"
   local ip
   ip="$(wait_ip "$vmid")"
@@ -298,45 +258,30 @@ cmd_deploy() {
 }
 
 cmd_update() {
-  local host="" action=switch build_local=0 target=""
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --action) action="$2"; shift 2 ;;
-      --build-local) build_local=1; shift ;;
-      --target) target="$2"; shift 2 ;;
-      -*) die "unknown option $1" ;;
-      *) host="$1"; shift ;;
-    esac
-  done
-  [[ -n "$host" ]] || usage
-  if [[ -z "$target" ]]; then
-    load_config
-    local name vmid ip
-    name="$(jq -r .name <<<"$(host_json "$host")")"
-    vmid="$(vm_id "$name")"
-    [[ -n "$vmid" && "$vmid" != MULTIPLE ]] || die "no single VM named '$name' in Proxmox (deploy it first: pve deploy $host)"
-    ip="$(agent_ipv4 "$vmid")"
-    [[ -n "$ip" ]] || die "VM $vmid has no IP from the guest agent (is it running?)"
-    target="$VM_USER@$ip"
-  fi
-  local args=(--flake "$FLAKE#$host" --target-host "$target" --sudo --ask-sudo-password)
-  # By default the VM builds its own new system, so the Mac needs no
-  # x86_64-linux builder. Evaluation (and fetching private inputs) stays local.
-  [[ "$build_local" == 1 ]] || args+=(--build-host "$target")
-  log "nixos-rebuild $action ${args[*]}"
-  nixos-rebuild "$action" "${args[@]}"
+  local host="$1"
+  load_config
+  local name vmid ip
+  name="$(jq -r .name <<<"$(host_json "$host")")"
+  vmid="$(vm_id "$name")"
+  [[ -n "$vmid" && "$vmid" != MULTIPLE ]] || die "no single VM named '$name' in Proxmox (deploy it first: pve deploy $host)"
+  ip="$(agent_ipv4 "$vmid")"
+  [[ -n "$ip" ]] || die "VM $vmid has no IP from the guest agent (is it running?)"
+  # The VM builds its own new system, so updates need no Linux builder.
+  log "updating $host at $ip"
+  nixos-rebuild switch --flake "$FLAKE#$host" \
+    --target-host "$VM_USER@$ip" --build-host "$VM_USER@$ip" \
+    --sudo --ask-sudo-password
 }
 
 cmd_passwd() {
-  local host="$1" user="${2:-}" vmid pw pw2
+  local host="$1" vmid pw pw2
   vmid="$(vmid_for "$host")"
-  user="${user:-$VM_USER}"
-  read -r -s -p "New password for $user on $host: " pw && echo >&2
+  read -r -s -p "New password for $VM_USER on $host: " pw && echo >&2
   read -r -s -p "Repeat: " pw2 && echo >&2
   [[ "$pw" == "$pw2" && -n "$pw" ]] || die "passwords do not match"
   api POST "/nodes/$PVE_NODE/qemu/$vmid/agent/set-user-password" \
-    --data-urlencode "username=$user" --data-urlencode "password=$pw" >/dev/null
-  log "password set for $user"
+    --data-urlencode "username=$VM_USER" --data-urlencode "password=$pw" >/dev/null
+  log "password set for $VM_USER"
 }
 
 cmd_pin() {
@@ -356,17 +301,6 @@ cmd_pin() {
   echo "PVE_PINNED_PUBKEY=sha256//$(openssl x509 -noout -pubkey <<<"$cert" | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl base64)"
 }
 
-cmd_status() {
-  load_config
-  api GET "/cluster/resources?type=vm" | jq -r --arg n "${1:-}" \
-    '.[] | select(($n == "" and ((.tags // "") | split(";") | index("nixos"))) or .name == $n) | [.vmid, .name, .status, .node] | @tsv' |
-    while IFS=$'\t' read -r vmid name status node; do
-      ip=""
-      [[ "$status" == running && "$node" == "$PVE_NODE" ]] && ip="$(agent_ipv4 "$vmid" || true)"
-      printf '%-6s %-20s %-8s %s\n' "$vmid" "$name" "$status" "${ip:--}"
-    done
-}
-
 vmid_for() {
   local name vmid
   name="$(jq -r .name <<<"$(host_json "$1")")"
@@ -376,35 +310,21 @@ vmid_for() {
 }
 
 case "${1:-}" in
-  hosts) list_hosts ;;
-  build)
-    [[ -n "${2:-}" ]] || usage
-    host_json "$2" >/dev/null
-    build_image "$2"
-    ;;
   deploy) shift; cmd_deploy "$@" ;;
-  update) shift; cmd_update "$@" ;;
-  status) shift; cmd_status "${1:-}" ;;
+  update)
+    [[ -n "${2:-}" ]] || usage
+    cmd_update "$2"
+    ;;
   token)
     [[ -n "${2:-}" ]] || usage
     load_config
     vmid="$(vmid_for "$2")"
     agent_exec "$vmid" /run/current-system/sw/bin/cat /etc/ipfs-health/env
     ;;
-  exec)
-    [[ -n "${2:-}" ]] || usage
-    host="$2"
-    shift 2
-    [[ "${1:-}" == -- ]] && shift
-    [[ $# -gt 0 ]] || usage
-    load_config
-    vmid="$(vmid_for "$host")"
-    agent_exec "$vmid" "$@"
-    ;;
   passwd)
     [[ -n "${2:-}" ]] || usage
     load_config
-    cmd_passwd "$2" "${3:-}"
+    cmd_passwd "$2"
     ;;
   pin) cmd_pin ;;
   *) usage ;;

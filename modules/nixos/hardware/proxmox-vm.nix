@@ -1,5 +1,5 @@
 # Proxmox VE virtual machine layout, shared by every host that runs as a VM
-# on Proxmox and is deployed from an image (config/scripts/pve-deploy.sh).
+# on Proxmox and is deployed from an image (`nix run .#pve -- deploy <host>`).
 #
 # Unlike the other modules this one is not in modules/nixos/default.nix and
 # has no enable switch: it imports NixOS's Proxmox image module, which fixes
@@ -16,8 +16,7 @@
 #   * cloud-init reading the VM's Cloud-Init drive (IP, SSH key, password);
 #     DHCP on every interface when it supplies no network settings
 #   * systemd-networkd instead of NetworkManager
-#   * two image outputs: system.build.VMA (.vma.zst for qmrestore) and
-#     system.build.qcow2 (for the API/web UI import)
+#   * system.build.qcow2: the disk image (flake output <host>-image)
 #
 # Options:
 #   myModules.proxmoxVm.name      Host and VM name.
@@ -118,14 +117,22 @@ in
       "ahci"
     ];
 
-    system.build.qcow2 = import "${modulesPath}/../lib/make-disk-image.nix" {
-      inherit config lib pkgs;
-      name = "${cfg.name}-proxmox";
-      baseName = "${cfg.name}-proxmox";
-      format = "qcow2-compressed";
-      inherit (config.proxmox) partitionTableType;
-      inherit (config.proxmox.qemuConf) additionalSpace;
-      inherit (config.virtualisation) diskSize;
-    };
+    # The image is written inside a small QEMU VM. Without KVM (a Mac's
+    # Rosetta Linux builder has none for x86_64) QEMU emulates the CPU:
+    # slower, same result. So the build does not insist on the kvm feature.
+    system.build.qcow2 =
+      lib.overrideDerivation
+        (import "${modulesPath}/../lib/make-disk-image.nix" {
+          inherit config lib pkgs;
+          name = "${cfg.name}-proxmox";
+          baseName = "${cfg.name}-proxmox";
+          format = "qcow2-compressed";
+          inherit (config.proxmox) partitionTableType;
+          inherit (config.proxmox.qemuConf) additionalSpace;
+          inherit (config.virtualisation) diskSize;
+        })
+        (_: {
+          requiredSystemFeatures = [ ];
+        });
   };
 }
