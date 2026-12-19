@@ -31,6 +31,8 @@
     ./hardware/power-management.nix
 
     ./services/firewall.nix
+    ./services/ipfs-health.nix
+    ./services/kubo.nix
     ./services/node-exporter.nix
     ./services/openssh.nix
   ];

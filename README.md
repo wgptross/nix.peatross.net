@@ -8,8 +8,9 @@ profile, adds its hardware configuration and sets whatever is unique to it.
 
 - nixpkgs: `nixos-26.11`
 - Home Manager: `release-26.11` (follows the same nixpkgs)
+- ipfs-health: the `ipfs.peatross.net` repository (source for the `ipfs` host)
 
-> **The three hosts are templates.** `desktop`, `laptop` and `server` ship
+> **All hosts are templates for now.** `desktop`, `laptop`, `server` and `ipfs` ship
 > with placeholder hardware configurations. They evaluate and build, but they
 > refuse to be activated until you generate a real
 > `hardware-configuration.nix` on the target machine. See
@@ -25,6 +26,7 @@ profile, adds its hardware configuration and sets whatever is unique to it.
 - [Creating a profile](#creating-a-profile)
 - [Adding a host](#adding-a-host)
 - [Home Manager](#home-manager) and [accounts](#accounts-and-roles)
+- [The ipfs.peatross.net host](#the-ipfspeatrossnet-host)
 - [Building, testing and applying](#building-testing-and-applying)
 - [Updating dependencies](#updating-dependencies)
 - [Rolling back](#rolling-back)
@@ -75,7 +77,7 @@ wins, without `mkForce`.
 | `profiles/` | `minimal`, `server`, `desktop`, `laptop`: compositions of modules. |
 | `users/default.nix` | Account roster: every login, its role and SSH keys. |
 | `users/home/default.nix` | Home Manager baseline shared by every human account. |
-| `packages/` | Local packages, built with `callPackage`. |
+| `packages/` | Local packages, built with `callPackage` (`sysinfo`, `ipfs-health`). |
 | `overlays/` | The overlay that exposes `packages/` as `pkgs.<name>`. |
 | `config/files/` | Plain dotfiles referenced from modules (e.g. `nvim/init.lua`). |
 | `config/scripts/` | Shell scripts that packages wrap (e.g. `sysinfo.sh`). |
@@ -360,6 +362,62 @@ Dotfiles that are easier to keep as plain files go in `config/files/` and are
 linked from a module, as `modules/home-manager/applications/neovim.nix` does
 with `config/files/nvim/init.lua`.
 
+## The ipfs.peatross.net host
+
+`hosts/ipfs` (`nixosConfigurations.ipfs`, FQDN `ipfs.peatross.net`) is a
+server-profile host that runs an IPFS node and the `ipfs-health` API from the
+`ipfs.peatross.net` project.
+
+How the pieces fit:
+
+- **Source.** The `ipfs-health` flake input points at
+  `git+ssh://git@github.com/wgptross/ipfs.peatross.net` (`flake = false`). Nothing
+  from that project is copied here; `flake.lock` pins the commit. Fetching it
+  needs a GitHub SSH key with access to that repository on the machine that
+  builds. To deploy a new version of the app: `nix flake update ipfs-health`.
+- **Build.** `packages/ipfs-health` builds it with `rustPlatform.buildRustPackage`
+  from the project's `Cargo.lock`, and runs its tests. The overlay exposes it
+  as `pkgs.ipfs-health`; `nix build .#ipfs-health` builds it alone.
+- **IPFS node.** `myModules.services.kubo` wraps NixOS `services.kubo`: RPC API
+  on `127.0.0.1:5001`, gateway on `127.0.0.1:8080`, swarm on 4001 TCP/UDP,
+  private-address discovery off (Kubo's server profile), GC above
+  `storageMax`, automatic repo migrations. Admin accounts are in the `ipfs`
+  group so they can use the `ipfs` CLI.
+- **Status API.** `myModules.services.ipfsHealth` runs the binary like the
+  project's own `ipfs-health.service` (`APP_ENV=prod`, `DynamicUser`, read-only
+  file system) and passes the non-secret values from
+  `config/prod.env.example` as environment variables. Port 9091 is opened.
+- **No Docker.** The app runs natively, so the host turns Docker off. The
+  project's `compose.prod.yml` is not used on NixOS.
+
+| Port | Service | Exposure |
+| --- | --- | --- |
+| 22/tcp | SSH | open (keys only) |
+| 4001/tcp+udp | IPFS swarm | open |
+| 9091/tcp | ipfs-health | open, bearer token required |
+| 9100/tcp | node exporter | closed (enable `nodeExporter.openFirewall` to scrape remotely) |
+| 5001/tcp | Kubo RPC API | localhost only |
+| 8080/tcp | Kubo gateway | localhost only |
+
+The API token is the one secret and stays out of Git. On the server, after the
+first switch:
+
+```sh
+sudo install -d -m 0700 /etc/ipfs-health
+echo "API_TOKEN=$(openssl rand -hex 32)" | sudo tee /etc/ipfs-health/env >/dev/null
+sudo chmod 0600 /etc/ipfs-health/env
+sudo systemctl restart ipfs-health
+curl -s -H "Authorization: Bearer <token>" http://ipfs.peatross.net:9091/health
+```
+
+Until that file exists, `ipfs-health` fails to start (prod requires a token);
+Kubo runs regardless. If Kubo's `API.Authorizations` is turned on later, put
+`IPFS_API_AUTH=bearer:...` in the same file.
+
+Tune it in `hosts/ipfs/default.nix`: `storageMax` to fit the data disk,
+`settings.WATCH_CIDS` for content that must stay pinned, and
+`listenAddress` to bind the API to a LAN/VPN address only.
+
 ## Building, testing and applying
 
 ```sh
@@ -387,7 +445,8 @@ nix flake update
 - `formatting`: fails if any `.nix` file differs from `nix fmt` output.
 - `eval-<host>`: forces full evaluation of each host (option conflicts,
   assertions, missing packages) without downloading or building it.
-- `sysinfo`: builds the example local package (Linux only).
+- `sysinfo`, `ipfs-health`: build the local packages, including ipfs-health's
+  `cargo test` (Linux only).
 
 ### Testing before applying
 
@@ -509,6 +568,8 @@ never as Nix strings. Put the integration in its own module, e.g.
 | `services.firewall.enable`, `.allowPing` | `services/firewall.nix` | nftables firewall policy |
 | `services.openssh.enable` | `services/openssh.nix` | sshd, keys only, no root login, port 22 open |
 | `services.nodeExporter.enable`, `.openFirewall` | `services/node-exporter.nix` | Prometheus node exporter on 9100 |
+| `services.kubo.enable`, `.storageMax`, `.openSwarmPort` | `services/kubo.nix` | Kubo IPFS node; RPC API and gateway on localhost only, swarm 4001 open |
+| `services.ipfsHealth.enable`, `.listenAddress`, `.openFirewall`, `.environmentFile`, `.settings`, `.package` | `services/ipfs-health.nix` | ipfs-health status API as a hardened systemd service |
 
 ### Home Manager (`myHome.*`)
 

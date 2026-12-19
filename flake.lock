@@ -21,6 +21,23 @@
         "type": "github"
       }
     },
+    "ipfs-health": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797707042,
+        "narHash": "sha256-Be/ihw7vOH4L8mEB+BIGxAZqB7RSNbY9r4vJp6tFORg=",
+        "ref": "refs/heads/main",
+        "rev": "a7a5eb1dfb0a7ca168ee8f3d212b6bd8b25e0d90",
+        "revCount": 3,
+        "type": "git",
+        "url": "ssh://git@github.com/wgptross/ipfs.peatross.net"
+      },
+      "original": {
+        "ref": "main",
+        "type": "git",
+        "url": "ssh://git@github.com/wgptross/ipfs.peatross.net"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1797630458,
@@ -40,6 +57,7 @@
     "root": {
       "inputs": {
         "home-manager": "home-manager",
+        "ipfs-health": "ipfs-health",
         "nixpkgs": "nixpkgs"
       }
     }

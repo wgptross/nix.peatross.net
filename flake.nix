@@ -8,6 +8,13 @@
       url = "github:nix-community/home-manager/release-26.11";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+
+    # Application source for hosts/ipfs (packages/ipfs-health builds it).
+    # Private repository: fetched over SSH with your own GitHub key.
+    ipfs-health = {
+      url = "git+ssh://git@github.com/wgptross/ipfs.peatross.net?ref=main";
+      flake = false;
+    };
   };
 
   outputs =
@@ -63,16 +70,18 @@
         desktop = mkHost ./hosts/desktop;
         laptop = mkHost ./hosts/laptop;
         server = mkHost ./hosts/server;
+        ipfs = mkHost ./hosts/ipfs;
       };
 
       # Reusable module trees, for use from other flakes.
       nixosModules.default = ./modules/nixos;
       homeModules.default = ./modules/home-manager;
 
-      overlays.default = import ./overlays;
+      overlays.default = import ./overlays { inherit inputs; };
 
       packages = forLinuxSystems (pkgs: {
         sysinfo = pkgs.callPackage ./packages/sysinfo { };
+        ipfs-health = pkgs.callPackage ./packages/ipfs-health { src = inputs.ipfs-health; };
       });
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt-tree);
@@ -93,7 +102,7 @@
               '';
         }
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-          inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) sysinfo;
+          inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) sysinfo ipfs-health;
         }
         # `nix flake check` alone does not fully evaluate NixOS systems. These
         # checks force each host's complete evaluation (option conflicts,
