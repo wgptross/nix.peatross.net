@@ -162,7 +162,7 @@ build_image() {
   local host="$1" out
   log "building the $host image (x86_64-linux: on a Mac this runs on the Linux builder, see README)"
   out="$(nix build --no-link --print-out-paths "$FLAKE#packages.x86_64-linux.$host-image")" ||
-    die "image build failed. On a Mac, is 'nix run .#linux-builder' running, with x86_64-linux in nix.conf's builders line? (README, 'Deploying to Proxmox')"
+    die "image build failed. On a Mac, is 'nix run .#linux-builder' running, with x86_64-linux in nix.conf's builders line? (docs/mac-setup.md)"
   echo "$out"/*.qcow2
 }
 
